@@ -1,2 +1,5 @@
 node_modules/
 .vercel/
+.venv/
+__pycache__/
+fetch-agent/.env
