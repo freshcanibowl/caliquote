@@ -1,0 +1,22 @@
+# CaliQuote
+
+AI weight-calibrated quoting agent for fresh produce suppliers in Malaysia and Southeast Asia.
+
+- Live app: https://caliquote.vercel.app
+- ASI:One agent: https://asi1.ai/ai/agent1qvde6qgt07eqtpe24fycaah9pymykh4fu69z7gzwsxajvqfggc20sz04e56
+- Source: https://github.com/freshcanibowl/caliquote
+
+## What it does
+
+Fresh produce wholesalers, seafood suppliers, and central kitchens receive hundreds of messy WhatsApp orders every night written in multilingual slang (Rojak: English + Bahasa Melayu + Chinese). CaliQuote turns those into itemized, weight-calibrated quotes with zero price hallucination:
+
+1. Rojak intent extraction — parses unstructured multilingual order text into structured SKUs and quantities.
+2. Zero-hallucination deterministic pricing — the LLM never does math; prices come from the merchant's editable market-rate table.
+3. Dynamic scale-weight tagging — variable-weight items (whole fish, chicken) are locked by count and calibrated to actual morning scale weight before dispatch.
+4. Multi-turn order state — add items, remove items, and confirm the order across chat turns.
+
+## Example
+
+Send the agent: "Boss, tmr morning send 5kg cili padi, 2 papan telur gred A, 3 ekor siakap, sama 10kg bawang besar."
+
+Built for Merry Shipmas 2026 — Challenge: Get your agent hired (ASI:One / Fetch.ai), Power-ups: Nebius open models + Shelled AI.
