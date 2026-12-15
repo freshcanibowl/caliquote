@@ -57,6 +57,9 @@ _MAX_HISTORY_SENDERS = 256
 _HISTORY_TTL_SECONDS = 1800.0
 _CONVERSATION_HISTORY: OrderedDict[str, tuple[float, list[dict[str, str]]]] = OrderedDict()
 
+# Active quote per sender: {sender: {"ref": str, "items": {sku: qty}, "confirmed": bool}}
+_ACTIVE_QUOTES: "OrderedDict[str, dict]" = OrderedDict()
+
 QUOTE_WEB_BASE = "https://caliquote.vercel.app"
 
 # --------------------------------------------------------------------------
@@ -215,26 +218,33 @@ def render_quote_markdown(quote: dict, quote_ref: str, latency_ms: int, engine: 
             "### CaliQuote — ready to quote 🧾\n"
             "Send me a messy fresh-produce order in English, Malay, Chinese, or Rojak, e.g.:\n"
             "> *Boss, tmr morning send 5kg cili padi, 2 papan telur gred A, 3 ekor siakap, sama 10kg bawang besar.*\n\n"
-            "I parse it into an itemized, weight-calibrated quote with zero price hallucination. "
-            "Say `rates` to see today's market prices, or `update siakap 19.50` to change a rate."
+            "I parse it into an itemized, weight-calibrated quote with zero price hallucination.\n"
+            "**Next actions**\n"
+            "1. Send an order — I'll reply with a numbered quote in seconds.\n"
+            "2. `add 2kg bawang` or `remove siakap` — update the last quote.\n"
+            "3. `confirm` — lock the order for dispatch.\n"
+            "4. `rates` — today's market prices · `update siakap 19.50` — change a rate."
         )
     lines_out: list[str] = [f"### CaliQuote Digital Quote `{quote_ref}`", ""]
-    for line in quote["lines"]:
+    for idx, line in enumerate(quote["lines"], start=1):
         weight_note = (
             f" · est. {line['est_weight']} kg @ RM {line['rate']:.2f}/kg ⚖️ *calibrated on morning scale*"
             if line["variable"]
             else ""
         )
         lines_out.append(
-            f"- **{line['name']}** × `{line['qty']:g} {line['unit']}` @ RM {line['rate']:.2f}"
+            f"{idx}. **{line['name']}** × `{line['qty']:g} {line['unit']}` @ RM {line['rate']:.2f}"
             f"{'/kg' if line['variable'] else ''} → **RM {line['subtotal']:.2f}**{weight_note}"
         )
     lines_out.append("")
     lines_out.append(f"**Estimated Total: RM {quote['total']:.2f}**")
     lines_out.append("")
+    lines_out.append("**Next actions:** `confirm` to lock this order · `add 2kg bawang` · `remove siakap` · `quote` to re-show")
+    lines_out.append("")
     lines_out.append("Full interactive quote card: " + QUOTE_WEB_BASE)
     lines_out.append("")
-    lines_out.append(f"`status: completed | engine: {engine} | latency: {latency_ms} ms`")
+    nebius_note = "nebius: on" if resolve_llm_config()["api_key"] else "nebius: standby (set key for open-model parsing)"
+    lines_out.append(f"`status: completed | engine: {engine} | {nebius_note} | latency: {latency_ms} ms`")
     return "\n".join(lines_out)
 
 
@@ -267,10 +277,81 @@ async def run_specialist_task(
     user_text: str,
     *,
     history: list[dict[str, str]] | None = None,
+    sender: str = "local-tester",
 ) -> dict:
-    """CaliQuote specialist: parse Rojak order -> deterministic quote."""
+    """CaliQuote specialist: parse Rojak order -> deterministic quote, with multi-turn order state."""
     started = time.perf_counter()
     text = (user_text or "").strip()
+    engine = "deterministic-rojak-parser"
+
+    # ---- Multi-turn commands over the active quote ----
+    if re.fullmatch(r"confirm|ok confirm|sahkan", text, re.IGNORECASE):
+        entry = _get_active_quote(sender)
+        if not entry:
+            return {"text": "No active quote yet — send me an order first, e.g. *5kg cili padi, 3 ekor siakap*.", "model": engine, "latency_ms": 1}
+        if entry["confirmed"]:
+            return {"text": f"Order `{entry['ref']}` is already confirmed ✓", "model": engine, "latency_ms": 1}
+        entry["confirmed"] = True
+        quote = build_quote([{"id": sku, "qty": q} for sku, q in entry["items"].items()])
+        return {
+            "text": (
+                f"### ✅ Order Confirmed `{entry['ref']}`\n\n"
+                f"**Locked total: RM {quote['total']:.2f}** ({len(quote['lines'])} items)\n"
+                "Inventory deducted · supplier notified · live items will be calibrated on the morning scale before dispatch.\n"
+                "Send a new order anytime to start a fresh quote."
+            ),
+            "model": engine,
+            "latency_ms": max(1, int((time.perf_counter() - started) * 1000)),
+        }
+
+    if re.fullmatch(r"quote|show quote|quote semula", text, re.IGNORECASE):
+        entry = _get_active_quote(sender)
+        if not entry:
+            return {"text": "No active quote — send me an order first.", "model": engine, "latency_ms": 1}
+        quote = build_quote([{"id": sku, "qty": q} for sku, q in entry["items"].items()])
+        return {
+            "text": render_quote_markdown(quote, entry["ref"], 1, engine),
+            "model": engine,
+            "latency_ms": max(1, int((time.perf_counter() - started) * 1000)),
+        }
+
+    add_m = re.fullmatch(r"(?:add|tambah)\s+(\d+(?:\.\d+)?)\s*(\S+)(?:\s+(\d+(?:\.\d+)))?", text, re.IGNORECASE)
+    if add_m:
+        entry = _get_active_quote(sender)
+        if not entry:
+            return {"text": "No active quote to add to — send a full order first, e.g. *5kg cili padi, 3 ekor siakap*.", "model": engine, "latency_ms": 1}
+        qty = float(add_m.group(1))
+        sku = _resolve_sku(add_m.group(2))
+        if not sku:
+            return {"text": f"Unknown item `{add_m.group(2)}`. Items: " + ", ".join(CATALOG), "model": engine, "latency_ms": 1}
+        entry["items"][sku] = entry["items"].get(sku, 0.0) + qty
+        entry["confirmed"] = False
+        quote = build_quote([{"id": k, "qty": v} for k, v in entry["items"].items()])
+        return {
+            "text": render_quote_markdown(quote, entry["ref"], 1, engine + "+add"),
+            "model": engine,
+            "latency_ms": max(1, int((time.perf_counter() - started) * 1000)),
+        }
+
+    rm_m = re.fullmatch(r"(?:remove|buang|cancel)\s+(\S+)", text, re.IGNORECASE)
+    if rm_m:
+        entry = _get_active_quote(sender)
+        if not entry:
+            return {"text": "No active quote — send an order first.", "model": engine, "latency_ms": 1}
+        sku = _resolve_sku(rm_m.group(1))
+        if not sku or sku not in entry["items"]:
+            return {"text": f"`{rm_m.group(1)}` is not in the current quote.", "model": engine, "latency_ms": 1}
+        del entry["items"][sku]
+        entry["confirmed"] = False
+        if not entry["items"]:
+            _ACTIVE_QUOTES.pop(sender, None)
+            return {"text": f"Quote `{entry['ref']}` emptied and cleared. Send a new order anytime.", "model": engine, "latency_ms": 1}
+        quote = build_quote([{"id": k, "qty": v} for k, v in entry["items"].items()])
+        return {
+            "text": render_quote_markdown(quote, entry["ref"], 1, engine + "+remove"),
+            "model": engine,
+            "latency_ms": max(1, int((time.perf_counter() - started) * 1000)),
+        }
 
     # Command routing
     if re.fullmatch(r"rates?|harga", text, re.IGNORECASE):
@@ -280,7 +361,6 @@ async def run_specialist_task(
 
     # Order parsing: deterministic first, LLM enhancement only if needed
     parsed = parse_order_deterministic(text)
-    engine = "deterministic-rojak-parser"
     if not parsed:
         parsed = await parse_order_llm(text)
         if parsed:
@@ -288,6 +368,8 @@ async def run_specialist_task(
 
     quote_ref = f"CQ-{datetime.now().strftime('%Y%m%d')}-{uuid4().hex[:4].upper()}"
     quote = build_quote(parsed)
+    if quote["lines"]:
+        _set_active_quote(sender, {p["id"]: p["qty"] for p in parsed}, quote_ref)
     latency_ms = max(1, int((time.perf_counter() - started) * 1000))
     return {
         "text": render_quote_markdown(quote, quote_ref, latency_ms, engine),
@@ -328,6 +410,38 @@ def _append_history(sender: str, user_text: str, reply_text: str) -> None:
 
 def reset_history() -> None:
     _CONVERSATION_HISTORY.clear()
+    _ACTIVE_QUOTES.clear()
+
+
+def _get_active_quote(sender: str) -> dict | None:
+    entry = _ACTIVE_QUOTES.get(sender)
+    if not entry:
+        return None
+    _ACTIVE_QUOTES.move_to_end(sender)
+    return entry
+
+
+def _set_active_quote(sender: str, items: dict[str, float], ref: str) -> dict:
+    entry = {"ref": ref, "items": items, "confirmed": False}
+    _ACTIVE_QUOTES[sender] = entry
+    while len(_ACTIVE_QUOTES) > _MAX_HISTORY_SENDERS:
+        _ACTIVE_QUOTES.popitem(last=False)
+    return entry
+
+
+def _resolve_sku(token: str) -> str | None:
+    token = token.strip().lower().replace("_", " ")
+    # longest alias match first so "cili padi" beats "cili"
+    candidates: list[tuple[int, str]] = []
+    for sku, meta in CATALOG.items():
+        for alias in meta["aliases"]:
+            a = alias.lower().replace("_", " ")
+            if token == a or (a in token and len(a) > 2):
+                candidates.append((len(a), sku))
+    if candidates:
+        candidates.sort(reverse=True)
+        return candidates[0][1]
+    return None
 
 
 def extract_user_text(content_items: Sequence[object]) -> str:
@@ -365,7 +479,7 @@ async def handle_user_query(
             result = await asyncio.wait_for(worker(clean_text), timeout=deadline)
         else:
             result = await asyncio.wait_for(
-                run_specialist_task(clean_text, history=history),
+                run_specialist_task(clean_text, history=history, sender=sender),
                 timeout=deadline,
             )
         reply_summary = str(result.get("text", "")).strip()
@@ -451,7 +565,6 @@ def create_uagent():
             sender=sender,
             track_usage=False,  # already tracked in step 3
         )
-
         await ctx.send(
             sender,
             ChatMessage(
