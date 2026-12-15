@@ -282,6 +282,8 @@ async def run_specialist_task(
     """CaliQuote specialist: parse Rojak order -> deterministic quote, with multi-turn order state."""
     started = time.perf_counter()
     text = (user_text or "").strip()
+    # ASI:One includes @mentions in message text; strip them so commands route correctly
+    text = re.sub(r"@\S+\s*", " ", text).strip()
     engine = "deterministic-rojak-parser"
 
     # ---- Multi-turn commands over the active quote ----
@@ -315,7 +317,11 @@ async def run_specialist_task(
             "latency_ms": max(1, int((time.perf_counter() - started) * 1000)),
         }
 
-    add_m = re.fullmatch(r"(?:add|tambah)\s+(\d+(?:\.\d+)?)\s*(\S+)(?:\s+(\d+(?:\.\d+)))?", text, re.IGNORECASE)
+    add_m = re.fullmatch(
+        r"(?:add|tambah)\s+(\d+(?:\.\d+)?)\s*(?:kg|papan|ekor|box|ikat|tray|托|条|只|公斤|盒)?\s*(\S+)",
+        text,
+        re.IGNORECASE,
+    )
     if add_m:
         entry = _get_active_quote(sender)
         if not entry:
