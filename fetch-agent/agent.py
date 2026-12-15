@@ -221,13 +221,13 @@ def render_quote_markdown(quote: dict, quote_ref: str, latency_ms: int, engine: 
     lines_out: list[str] = [f"### CaliQuote Digital Quote `{quote_ref}`", ""]
     for line in quote["lines"]:
         weight_note = (
-            f" · est. {line['est_weight']} kg ⚖️ *calibrated on morning scale*"
+            f" · est. {line['est_weight']} kg @ RM {line['rate']:.2f}/kg ⚖️ *calibrated on morning scale*"
             if line["variable"]
             else ""
         )
         lines_out.append(
             f"- **{line['name']}** × `{line['qty']:g} {line['unit']}` @ RM {line['rate']:.2f}"
-            f" → **RM {line['subtotal']:.2f}**{weight_note}"
+            f"{'/kg' if line['variable'] else ''} → **RM {line['subtotal']:.2f}**{weight_note}"
         )
     lines_out.append("")
     lines_out.append(f"**Estimated Total: RM {quote['total']:.2f}**")

@@ -489,7 +489,7 @@
                 ${line.variableWeight ? `<span class="mono text-[9px] bg-amber-100 text-amber-800 border border-amber-300 px-1.5 py-0.5 rounded font-bold tracking-wider">${t('estWeightTag')}</span>` : ''}
               </div>
               <div class="mono text-[10px] text-slate-500 mt-0.5">
-                @ RM ${line.price.toFixed(2)} / ${unit}${line.variableWeight ? ` · est. ${effectiveWeight.toFixed(2)} ${kgLabel}` : ''}
+                @ RM ${line.price.toFixed(2)} / ${line.variableWeight ? (lang === 'zh' ? '公斤' : 'kg') : unit}${line.variableWeight ? ` · est. ${effectiveWeight.toFixed(2)} ${kgLabel}` : ''}
               </div>
             </div>
             <div class="flex items-center border border-slate-400 rounded bg-white mx-3">
@@ -517,7 +517,7 @@
       const lines = currentQuoteLines.map(l => {
         const w = l.variableWeight ? (l.qty * l.avgKgPerUnit) : l.qty;
         const unit = l.unitKeys[lang] || l.unitKeys.en;
-        return `• ${l.names[lang] || l.names.en} x ${l.qty} ${unit} = RM ${(w * l.price).toFixed(2)}${l.variableWeight ? ' (' + t('estWeightTag') + ')' : ''}`;
+        return `• ${l.names[lang] || l.names.en} x ${l.qty} ${unit} = RM ${(w * l.price).toFixed(2)}${l.variableWeight ? ' (' + t('estWeightTag') + ', ' + (lang === 'zh' ? '每公斤 RM ' : 'RM/kg ') + l.price.toFixed(2) + ')' : ''}`;
       }).join('\n');
       const total = document.getElementById('totalAmount').textContent;
       const msg = `*${t('summaryHeader')} (${document.getElementById('quoteId').textContent})*\n${lines}\n*${t('summaryTotal')}: ${total}*\n_${t('summaryNote')}_`;
