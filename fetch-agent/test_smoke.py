@@ -59,7 +59,7 @@ class _MockServer:
                         "choices": [
                             {
                                 "message": {
-                                    "content": "Found 2 direct flights and prepared booking options."
+                                    "content": '[{"id":"siakap","qty":3}]'
                                 }
                             }
                         ],
@@ -106,14 +106,14 @@ class FetchAgentSmokeTests(unittest.TestCase):
         # asyncio.run waits for the telemetry executor during shutdown.
         reply = asyncio.run(
             agent.handle_user_query(
-                "Find direct flights from SFO to LHR tomorrow",
+                "Three whole seabass please",
                 sender=sender,
                 sla_seconds=5.0,
             )
         )
-        self.assertIn("### Specialist Result", reply)
-        self.assertIn("Found 2 direct flights", reply)
-        self.assertIn("meta-llama/Meta-Llama-3.1-8B-Instruct", reply)
+        self.assertIn("### CaliQuote Digital Quote", reply)
+        self.assertIn("RM 45.90", reply)
+        self.assertIn("nebius-open-model", reply)
         self.assertIn("status: completed", reply)
 
         self.assertEqual(len(self.mock.ingest_calls), 1)
@@ -134,20 +134,53 @@ class FetchAgentSmokeTests(unittest.TestCase):
             "meta-llama/Meta-Llama-3.1-8B-Instruct",
         )
 
-        # Follow-up turn from same sender should include prior context.
-        asyncio.run(
-            agent.handle_user_query(
-                "Make it 2 bullets",
-                sender=sender,
-                sla_seconds=5.0,
-                track_usage=False,
-            )
-        )
-        self.assertEqual(len(self.mock.llm_calls), 2)
-        second_messages = self.mock.llm_calls[1]["body"]["messages"]
-        self.assertGreaterEqual(len(second_messages), 4)
-        self.assertEqual(second_messages[1]["role"], "user")
-        self.assertEqual(second_messages[2]["role"], "assistant")
+        # Follow-up uses deterministic state without a second model call.
+        again = asyncio.run(agent.handle_user_query("add 2kg bawang", sender=sender, track_usage=False))
+        self.assertIn("RM 54.30", again)
+        self.assertEqual(len(self.mock.llm_calls), 1)
+        self.assertEqual(len(self.mock.ingest_calls), 1)
+        history = agent._get_history(sender)
+        self.assertEqual([x["role"] for x in history[-4:]], ["user","assistant"] * 2)
+
+    def test_telemetry_missing_and_distinct_senders(self):
+        with patch.dict(os.environ, {"MS_INGEST_KEY": ""}):
+            fetch_users_ping._post_ping("synthetic-one")
+        self.assertEqual(self.mock.ingest_calls, [])
+        for sender in ["synthetic-one", "synthetic-one", "synthetic-two"]:
+            fetch_users_ping._post_ping(sender)
+        ids = [c["body"]["hashed_person_id"] for c in self.mock.ingest_calls]
+        self.assertEqual(ids[0], ids[1])
+        self.assertNotEqual(ids[0], ids[2])
+        self.assertTrue(all("synthetic-" not in c["raw"] for c in self.mock.ingest_calls))
+
+    def test_public_rate_change_blocked(self):
+        reply = asyncio.run(agent.handle_user_query("update siakap 99", sender="viewer", track_usage=False))
+        self.assertIn("supplier account",reply)
+        self.assertEqual(agent.CATALOG["siakap"]["price"],18)
+
+    def test_kg_and_count(self):
+        def ask(text):
+            return asyncio.run(agent.handle_user_query(text, track_usage=False))
+        self.assertIn("RM 54.00", ask("3kg siakap, deliver 9am"))
+        self.assertIn("9am", ask("quote"))
+        self.assertIn("RM 72.00", ask("add 1kg siakap"))
+        self.assertIn("Cannot combine", ask("add 1 ekor siakap"))
+        self.assertIn("RM 72.00", ask("confirm"))
+        self.assertIn("RM 45.90", ask("3 ekor siakap"))
+        self.assertIn("RM 54.00", ask("3公斤金目鲈"))
+        self.assertIn("RM 18.00 / kg", ask("rates"))
+
+    def test_review_edit(self):
+        def ask(text):
+            return asyncio.run(agent.handle_user_query(text, track_usage=False))
+        self.assertIn("RM 188.00", ask("5kg cili padi, 2 papan telur, 3 ekor siakap, 10kg bawang before 7am"))
+        self.assertIn("9am",ask("deliver 9am"))
+        reply = ask("8kg cili, 2 siakap, add 20kg kentang + 5 maggi, deliver 9am")
+        for field in ["kentang","maggi","9am","blocked"]:
+            self.assertIn(field, reply)
+        self.assertIn("No active quote", ask("confirm"))
+        self.assertIn("blocked",ask("2kg telur"))
+        self.assertIn("blocked",ask("1.5 ekor siakap"))
 
     def test_openai_fallback_when_nebius_unset_or_placeholder(self) -> None:
         os.environ["NEBIUS_API_KEY"] = "your-nebius-api-key"
@@ -159,13 +192,13 @@ class FetchAgentSmokeTests(unittest.TestCase):
 
         reply = asyncio.run(
             agent.handle_user_query(
-                "Draft a 3-step checklist",
+                "Three whole seabass please",
                 sender="agent1qopenaiuser",
                 track_usage=False,
             )
         )
         self.assertIn("status: completed", reply)
-        self.assertIn("gpt-4o-mini", reply)
+        self.assertIn("RM 45.90", reply)
         self.assertEqual(self.mock.llm_calls[0]["auth"], "Bearer test-openai-key")
         self.assertEqual(self.mock.llm_calls[0]["body"]["model"], "gpt-4o-mini")
 
@@ -213,7 +246,7 @@ class FetchAgentSmokeTests(unittest.TestCase):
     def test_local_test_cli_does_not_track(self) -> None:
         output = io.StringIO()
         with (
-            patch("sys.argv", ["agent.py", "--local-test", "Find direct flights"]),
+            patch("sys.argv", ["agent.py", "--local-test", "Three whole seabass please"]),
             redirect_stdout(output),
         ):
             agent.main()
@@ -224,3 +257,4 @@ class FetchAgentSmokeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

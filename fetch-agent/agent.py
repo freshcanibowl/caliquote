@@ -126,18 +126,44 @@ def is_placeholder_seed(seed: str) -> bool:
 # --------------------------------------------------------------------------
 # Parsing: deterministic first (fast path), Nebius open model as enhancer
 # --------------------------------------------------------------------------
+_TIME = re.compile(r"(?:before\s+|sebelum\s+)?\b(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*[ap]m\b|\b(?:[01]?\d|2[0-3]):[0-5]\d\b", re.I)
+_LINE = re.compile(rf"(-?\d+(?:\.\d+)?)\s*({_UNIT_ALIASES})?\s*([^\d,+;，。\n]+)", re.I)
+
+
+def inspect_order(text):
+    times = _TIME.findall(text)
+    items, pending = {}, []
+    for match in _LINE.finditer(_TIME.sub(" ", text.lower())):
+        qty, unit, name = match.groups()
+        qty = float(qty)
+        sku = next((key for key, meta in CATALOG.items()
+                    if any(re.match(re.escape(alias) + r"(?![a-z])", name.strip())
+                           for alias in meta["aliases"])), None)
+        meta = CATALOG.get(sku, {})
+        kg = unit in ("kg", "公斤")
+        valid = (not unit or (kg and meta.get("unit") != "papan")
+                 or (meta.get("variable") and unit in ("ekor", "条", "只"))
+                 or (meta.get("unit") == "papan" and unit in ("tray", "托", "papan")))
+        if (not sku or not valid or not 0 < qty <= 1_000_000
+                or (not kg and meta["unit"] != "kg" and not qty.is_integer())):
+            pending.append(re.sub(r"[^\w .-]", "", match.group().strip())[:60])
+            continue
+        items[sku] = {"id": sku, "qty": qty, "kg": kg}
+    for word in ("kentang", "maggi", "土豆", "马铃薯"):
+        if word in text.lower() and not any(word in part for part in pending):
+            pending.append(word)
+    return list(items.values()), pending, times[-1] if times else ""
+
+
 def parse_order_deterministic(text: str) -> list[dict]:
-    """Regex parser over the catalog aliases. Handles Rojak quantity patterns."""
-    items: list[dict] = []
-    lower = text.lower()
-    for sku, meta in CATALOG.items():
-        for alias in meta["aliases"]:
-            pattern = rf"(\d+(?:\.\d+)?)\s*(?:{_UNIT_ALIASES})?\s*{re.escape(alias.lower())}"
-            m = re.search(pattern, lower)
-            if m:
-                items.append({"id": sku, "qty": float(m.group(1))})
-                break
-    return items
+    return inspect_order(text)[0]
+
+
+def active_bill(entry):
+    quote = build_quote([{"id": k, "qty": v, "kg": k in entry["kg"]}
+                         for k, v in entry["items"].items()])
+    quote["delivery"] = entry["delivery"]
+    return quote
 
 
 async def parse_order_llm(text: str) -> list[dict]:
@@ -195,6 +221,8 @@ def build_quote(parsed_items: list[dict]) -> dict:
         meta = CATALOG.get(sku)
         if not meta or qty <= 0:
             continue
+        if item.get("kg") and meta["variable"]:
+            meta = dict(meta, variable=False, unit="kg")
         eff_weight = qty * meta["avg_kg"] if meta["variable"] else qty
         subtotal = round(eff_weight * meta["price"], 2)
         total += subtotal
@@ -234,11 +262,13 @@ def render_quote_markdown(quote: dict, quote_ref: str, latency_ms: int, engine: 
         )
         lines_out.append(
             f"{idx}. **{line['name']}** × `{line['qty']:g} {line['unit']}` @ RM {line['rate']:.2f}"
-            f"{'/kg' if line['variable'] else ''} → **RM {line['subtotal']:.2f}**{weight_note}"
+            f"{'/kg' if line['variable'] or line['unit']=='kg' else ''} → **RM {line['subtotal']:.2f}**{weight_note}"
         )
     lines_out.append("")
     lines_out.append(f"**Estimated Total: RM {quote['total']:.2f}**")
     lines_out.append("")
+    if quote.get("delivery"):
+        lines_out.append("Delivery: " + quote["delivery"])
     lines_out.append("**Next actions:** `confirm` to lock this order · `add 2kg bawang` · `remove siakap` · `quote` to re-show")
     lines_out.append("")
     lines_out.append("Full interactive quote card: " + QUOTE_WEB_BASE)
@@ -255,7 +285,7 @@ def handle_rates_command() -> str:
     lines = ["### Today's Fresh Market Rate (MYR) 📋", ""]
     for meta in CATALOG.values():
         tag = "⚖️ scale-weighted" if meta["variable"] else "fixed"
-        lines.append(f"- {meta['name']} — RM {meta['price']:.2f} / {meta['unit']} ({tag})")
+        lines.append(f"- {meta['name']} — RM {meta['price']:.2f} / {'kg' if meta['variable'] else meta['unit']} ({tag})")
     lines.append("")
     lines.append("Update a rate with: `update siakap 19.50`")
     return "\n".join(lines)
@@ -268,9 +298,11 @@ def handle_update_command(text: str) -> str:
     sku, price = m.group(1).lower(), float(m.group(2))
     if sku not in CATALOG:
         return f"Unknown SKU `{sku}`. SKUs: " + ", ".join(CATALOG)
+    if not 0 < price <= 1000000:
+        return "Invalid rate."
     CATALOG[sku]["price"] = price
     meta = CATALOG[sku]
-    return f"✅ Rate updated: {meta['name']} now RM {price:.2f} / {meta['unit']}."
+    return f"✅ Rate updated: {meta['name']} now RM {price:.2f} / {'kg' if meta['variable'] else meta['unit']}."
 
 
 async def run_specialist_task(
@@ -294,12 +326,12 @@ async def run_specialist_task(
         if entry["confirmed"]:
             return {"text": f"Order `{entry['ref']}` is already confirmed ✓", "model": engine, "latency_ms": 1}
         entry["confirmed"] = True
-        quote = build_quote([{"id": sku, "qty": q} for sku, q in entry["items"].items()])
+        quote = active_bill(entry)
         return {
             "text": (
                 f"### ✅ Order Confirmed `{entry['ref']}`\n\n"
                 f"**Locked total: RM {quote['total']:.2f}** ({len(quote['lines'])} items)\n"
-                "Inventory deducted · supplier notified · live items will be calibrated on the morning scale before dispatch.\n"
+                "Demo confirmation only. Inventory and supplier systems are unchanged.\n"
                 "Send a new order anytime to start a fresh quote."
             ),
             "model": engine,
@@ -310,7 +342,7 @@ async def run_specialist_task(
         entry = _get_active_quote(sender)
         if not entry:
             return {"text": "No active quote — send me an order first.", "model": engine, "latency_ms": 1}
-        quote = build_quote([{"id": sku, "qty": q} for sku, q in entry["items"].items()])
+        quote = active_bill(entry)
         return {
             "text": render_quote_markdown(quote, entry["ref"], 1, engine),
             "model": engine,
@@ -329,10 +361,20 @@ async def run_specialist_task(
         qty = float(add_m.group(1))
         sku = _resolve_sku(add_m.group(2))
         if not sku:
-            return {"text": f"Unknown item `{add_m.group(2)}`. Items: " + ", ".join(CATALOG), "model": engine, "latency_ms": 1}
+            _ACTIVE_QUOTES.pop(sender, None)
+            return {"text": f"Confirmation blocked. Unknown item `{add_m.group(2)}`. Items: " + ", ".join(CATALOG), "model": engine, "latency_ms": 1}
+        additions, errors, _ = inspect_order(text)
+        if errors or not additions:
+            _ACTIVE_QUOTES.pop(sender, None)
+            return {"text": "Check product and unit. No items added.", "model": engine, "latency_ms": 1}
+        by_weight = additions[0]["kg"]
+        if CATALOG[sku]["variable"] and sku in entry["items"] and by_weight != (sku in entry["kg"]):
+            return {"text": "Cannot combine kg and ekor. Please resend the full order.", "model": engine, "latency_ms": 1}
+        if by_weight:
+            entry["kg"].add(sku)
         entry["items"][sku] = entry["items"].get(sku, 0.0) + qty
         entry["confirmed"] = False
-        quote = build_quote([{"id": k, "qty": v} for k, v in entry["items"].items()])
+        quote = active_bill(entry)
         return {
             "text": render_quote_markdown(quote, entry["ref"], 1, engine + "+add"),
             "model": engine,
@@ -348,11 +390,12 @@ async def run_specialist_task(
         if not sku or sku not in entry["items"]:
             return {"text": f"`{rm_m.group(1)}` is not in the current quote.", "model": engine, "latency_ms": 1}
         del entry["items"][sku]
+        entry["kg"].discard(sku)
         entry["confirmed"] = False
         if not entry["items"]:
             _ACTIVE_QUOTES.pop(sender, None)
             return {"text": f"Quote `{entry['ref']}` emptied and cleared. Send a new order anytime.", "model": engine, "latency_ms": 1}
-        quote = build_quote([{"id": k, "qty": v} for k, v in entry["items"].items()])
+        quote = active_bill(entry)
         return {
             "text": render_quote_markdown(quote, entry["ref"], 1, engine + "+remove"),
             "model": engine,
@@ -363,10 +406,22 @@ async def run_specialist_task(
     if re.fullmatch(r"rates?|harga", text, re.IGNORECASE):
         return {"text": handle_rates_command(), "model": "deterministic-rules", "latency_ms": 1}
     if re.match(r"update\s+\S+\s+\d+(?:\.\d+)?", text, re.IGNORECASE):
+        if not sender or sender != os.getenv("CALIQUOTE_RATE_OWNER", "").strip():
+            return {"text": "Rate changes require the supplier account.", "model": engine, "latency_ms": 1}
         return {"text": handle_update_command(text), "model": "deterministic-rules", "latency_ms": 1}
 
     # Order parsing: deterministic first, LLM enhancement only if needed
-    parsed = parse_order_deterministic(text)
+    parsed, pending, delivery = inspect_order(text)
+    if pending:
+        _ACTIVE_QUOTES.pop(sender, None)
+        return {"text": "Incomplete quote. Unpriced items or invalid units: " + ", ".join(pending)
+                + (("\nDelivery: " + delivery) if delivery else "")
+                + "\nConfirmation blocked. Please resend a complete priced order.",
+                "model": engine, "latency_ms": 1}
+    if delivery and not parsed and (entry := _get_active_quote(sender)):
+        entry.update(delivery=delivery, confirmed=False)
+        return {"text": render_quote_markdown(active_bill(entry), entry["ref"], 1, engine),
+                "model": engine, "latency_ms": 1}
     if not parsed:
         parsed = await parse_order_llm(text)
         if parsed:
@@ -375,7 +430,9 @@ async def run_specialist_task(
     quote_ref = f"CQ-{datetime.now().strftime('%Y%m%d')}-{uuid4().hex[:4].upper()}"
     quote = build_quote(parsed)
     if quote["lines"]:
-        _set_active_quote(sender, {p["id"]: p["qty"] for p in parsed}, quote_ref)
+        entry = _set_active_quote(sender, {p["id"]: p["qty"] for p in parsed}, quote_ref)
+        entry.update(kg={p["id"] for p in parsed if p.get("kg")}, delivery=delivery)
+        quote["delivery"] = delivery
     latency_ms = max(1, int((time.perf_counter() - started) * 1000))
     return {
         "text": render_quote_markdown(quote, quote_ref, latency_ms, engine),
@@ -495,7 +552,7 @@ async def handle_user_query(
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         LOGGER.warning("SLA timeout after %d ms (deadline=%.1fs)", elapsed_ms, deadline)
         return (
-            "### Fast Fallback (SLA Guard)\n"
+            "### Fast Fallback (SLA Guard Triggered)\n"
             "The upstream engine exceeded the reply deadline. Try a shorter order, "
             "or send `rates` to see today's price sheet.\n"
             f"`status: fallback_timeout | latency: {elapsed_ms} ms`"
@@ -523,6 +580,8 @@ def create_uagent():
         chat_protocol_spec,
     )
 
+    ready = all(os.getenv(k, "").strip() for k in ("MS_PROJECT_ID", "MS_INGEST_KEY"))
+    LOGGER.info("Shipmas configuration: %s", "present (receipt unverified)" if ready else "missing")
     seed = os.getenv("AGENT_SEED", "").strip()
     if is_placeholder_seed(seed) and os.getenv("ALLOW_DEV_SEED", "").lower() != "true":
         raise ValueError(
@@ -612,3 +671,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

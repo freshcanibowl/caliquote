@@ -211,7 +211,8 @@
           <div>
             <span class="mono text-[10px] text-emerald-300 uppercase tracking-[0.18em]" data-i18n="officialQuote">Official Digital Quote</span>
             <h3 class="mono text-lg font-bold text-white mt-1" id="quoteId">CQ-——</h3>
-            <p class="text-[11px] text-slate-400 mt-0.5" id="deliveryNote" data-i18n="deliveryNote">Delivery: Tomorrow Morning (Before 7:00 AM)</p>
+            <p class="text-[11px] text-slate-400 mt-0.5" id="deliveryNote"></p>
+            <p id="review" role="alert" class="text-sm text-amber-800 font-semibold"></p>
           </div>
           <span id="statusBadge" class="stamp stamp-draft" data-i18n="draftBadge">Draft</span>
         </div>
@@ -278,7 +279,6 @@
         tagScale: '⚖ SCALE', tagFixed: 'FIXED',
         officialQuote: 'Official Digital Quote',
         draftBadge: 'Draft',
-        deliveryNote: 'Delivery: Tomorrow Morning (Before 7:00 AM)',
         quotePlaceholder: 'Click "Calibrate & Generate Quote" to parse order...',
         pricingEngine: 'Pricing Engine', rateLock: 'Deterministic Rate Lock',
         estTotal: 'Estimated Total',
@@ -311,7 +311,6 @@
         tagScale: '⚖ TIMBANG', tagFixed: 'TETAP',
         officialQuote: 'Sebut Harga Digital Rasmi',
         draftBadge: 'Draf',
-        deliveryNote: 'Penghantaran: Esok Pagi (Sebelum 7:00 AM)',
         quotePlaceholder: 'Klik "Kira & Hasilkan Sebut Harga" untuk memproses pesanan...',
         pricingEngine: 'Enjin Harga', rateLock: 'Kunci Kadar Deterministik',
         estTotal: 'Jumlah Anggaran',
@@ -344,7 +343,6 @@
         tagScale: '⚖ 过秤', tagFixed: '固定',
         officialQuote: '正式数字报价单',
         draftBadge: '草稿',
-        deliveryNote: '配送：明天早上（7:00 AM 前）',
         quotePlaceholder: '点击「校准并生成报价单」解析订单…',
         pricingEngine: '算价引擎', rateLock: '确定性价格锁定',
         estTotal: '预估总额',
@@ -393,17 +391,29 @@
       { id: 'ayam_bulat', names: { en: 'Ayam Segar Bulat / Fresh Whole Chicken (~1.8kg ea)', ms: 'Ayam Segar Bulat (~1.8kg/ekor)', zh: '新鲜光鸡（约1.8公斤/只）' }, aliases: ['ayam', 'chicken', '光鸡'], unitKeys: { en: 'ekor', ms: 'ekor', zh: '只' }, price: 10.50, variableWeight: true, avgKgPerUnit: 1.8 }
     ];
 
-    let currentQuoteLines = [];
+    let currentQuoteLines = [], pending = [], delivery = '', generated = false;
+    function invalidateQuote() {
+      generated = false;
+      currentQuoteLines = [];
+      pending = [];
+      delivery = '';
+      for (const id of ['quoteItems','review','deliveryNote']) document.getElementById(id).textContent = '';
+      document.getElementById('totalAmount').textContent = 'RM 0.00';
+      document.getElementById('statusBadge').textContent = t('awaitingBadge');
+      document.getElementById('statusBadge').className = 'stamp stamp-await';
+      document.getElementById('confirmBtn').disabled = true;
+    }
+    document.getElementById('orderInput').addEventListener('input', invalidateQuote);
 
     function renderCatalog() {
       const tbody = document.getElementById('priceTableBody');
       tbody.innerHTML = catalog.map((item, idx) => `
         <tr>
           <td class="py-2 pr-2 font-medium text-slate-800">${item.names[lang] || item.names.en}</td>
-          <td class="py-2 pr-2 text-slate-500">${item.unitKeys[lang] || item.unitKeys.en}</td>
+          <td class="py-2 pr-2 text-slate-500">${item.variableWeight ? (lang === 'zh' ? '公斤' : 'kg') : item.unitKeys[lang]}</td>
           <td class="py-2 pr-2">
             <input type="number" step="0.1" min="0" value="${item.price.toFixed(2)}" aria-label="Rate for ${item.names.en}"
-              onchange="catalog[${idx}].price = parseFloat(this.value) || 0; recalculate();"
+              onchange="catalog[${idx}].price = Math.max(0,parseFloat(this.value) || 0); recalculate();"
               class="w-20 text-xs font-semibold text-emerald-800 rounded px-1.5 py-0.5" />
           </td>
           <td class="py-2">
@@ -416,6 +426,7 @@
     }
 
     function loadSampleOrder() {
+      invalidateQuote();
       document.getElementById('orderInput').value =
         "Boss, tmr morning hantar kedai before 7am: 5kg cili padi merah, 2 papan telur gred A, 3 ekor siakap segar, sama 10kg bawang besar india.";
     }
@@ -456,29 +467,44 @@
         }
       }
 
-      // Deterministic Fallback Parser (guarantees 100% uptime in demos)
-      if (!parsedItems.length) {
-        status.textContent = t('engineLocal');
-        const lower = text.toLowerCase();
-        catalog.forEach(item => {
-          for (const alias of item.aliases) {
-            const regex = new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(?:kg|papan|ekor|box|ikat)?\\s*${alias}`, 'i');
-            const match = lower.match(regex);
-            if (match) {
-              parsedItems.push({ id: item.id, qty: parseFloat(match[1]) });
-              break;
-            }
-          }
-        });
+      if (document.getElementById('orderInput').value.trim() !== text) {
+        btn.disabled=false;
+        document.querySelector('#generateBtn span').textContent=t('generateBtn');
+        return;
       }
-
-      // Deterministic Math Calculation (Zero LLM Arithmetic)
-      currentQuoteLines = parsedItems.map(p => {
-        const product = catalog.find(c => c.id === p.id);
-        if (!product) return null;
-        return { ...product, qty: p.qty };
-      }).filter(Boolean);
-
+      const input = text.toLowerCase();
+      const times = [...input.matchAll(/(?:before\s+|sebelum\s+)?\b(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*[ap]m\b|\b(?:[01]?\d|2[0-3]):[0-5]\d\b/gi)];
+      delivery = times.at(-1)?.[0] || '';
+      const order = input.replace(/(?:before\s+|sebelum\s+)?\b(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*[ap]m\b|\b(?:[01]?\d|2[0-3]):[0-5]\d\b/gi,' ');
+      pending = [];
+      const lines = new Map();
+      for (const m of order.matchAll(/(-?\d+(?:\.\d+)?)\s*(kg|papan|ekor|tray|公斤|托|条|只)?\s*([^\d,+;，。\n]+)/gu)) {
+        const qty = Number(m[1]), unit = m[2] || '', name = m[3].trim();
+        const item = catalog.find(c => c.aliases.some(a => name.startsWith(a) && !/[a-z]/.test(name[a.length] || '')));
+        const kg = ['kg','公斤'].includes(unit);
+        const valid = item && (!unit || (kg && item.unitKeys.en !== 'papan') ||
+          (item.variableWeight && ['ekor','条','只'].includes(unit)) ||
+          (item.unitKeys.en === 'papan' && ['tray','托','papan'].includes(unit)));
+        if (!valid || !(qty>0 && qty<=1000000) || (!kg && item.unitKeys.en!=='kg' && !Number.isInteger(qty))) {
+          pending.push(m[0].trim()); continue;
+        }
+        lines.set(item.id, {...item, qty, ...(kg ? {variableWeight:false, unitKeys:{en:'kg',ms:'kg',zh:'公斤'}} : {})});
+      }
+      if (lines.size || pending.length || !Array.isArray(parsedItems)) {
+        status.textContent = t('engineLocal');
+      } else {
+        for (const p of parsedItems) {
+          const product = catalog.find(c => c.id === p?.id);
+          if (product && Number.isFinite(p.qty) && p.qty>0 && p.qty<=1000000)
+            lines.set(p.id, {...product, qty:p.qty});
+        }
+        if (lines.size) pending.push({en:'Verify model quantities and enter explicit units',ms:'Semak kuantiti dan masukkan unit',zh:'请核对模型数量并输入明确单位'}[lang]);
+      }
+      for (const name of ['kentang','maggi','土豆','马铃薯']) {
+        if (input.includes(name) && !pending.some(x=>x.includes(name))) pending.push(name);
+      }
+      currentQuoteLines = [...lines.values()];
+      generated = true;
       document.getElementById('quoteId').textContent = 'CQ-' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '-' + String(Math.floor(10 + Math.random() * 89)).padStart(2, '0');
       document.getElementById('statusBadge').className = 'stamp stamp-await';
       document.getElementById('statusBadge').textContent = t('awaitingBadge');
@@ -490,12 +516,22 @@
 
     function recalculate() {
       const container = document.getElementById('quoteItems');
-      if (!currentQuoteLines.length) return;
+      if (!generated) return;
+      document.getElementById('deliveryNote').textContent = {en:'Delivery',ms:'Penghantaran',zh:'配送'}[lang] + ' · ' + (delivery || {en:'Not specified',ms:'Belum ditetapkan',zh:'未指定'}[lang]);
+      const blocked = pending.length || !currentQuoteLines.length ||
+        currentQuoteLines.some(line=>!(catalog.find(c=>c.id===line.id).price>0));
+      document.getElementById('statusBadge').textContent = t('awaitingBadge');
+      document.getElementById('statusBadge').className = 'stamp stamp-await';
+      document.getElementById('review').textContent = blocked ?
+        {en:'Incomplete quote · Check unpriced items or units',ms:'Sebut harga belum lengkap · Semak harga atau unit',zh:'报价未完成 · 请核对缺价商品或单位'}[lang] + ' · ' + pending.join(', ') : '';
+      document.getElementById('confirmBtn').disabled = !!blocked;
+      for (const line of currentQuoteLines) line.price = catalog.find(c=>c.id===line.id).price;
+
 
       let grandTotal = 0;
       container.innerHTML = currentQuoteLines.map((line, i) => {
         const effectiveWeight = line.variableWeight ? (line.qty * line.avgKgPerUnit) : line.qty;
-        const subtotal = effectiveWeight * line.price;
+        const subtotal = Math.round((effectiveWeight * line.price + 1e-9) * 100) / 100;
         grandTotal += subtotal;
         const unit = line.unitKeys[lang] || line.unitKeys.en;
         const kgLabel = lang === 'zh' ? '公斤' : 'kg';
@@ -523,29 +559,29 @@
         `;
       }).join('');
 
-      document.getElementById('totalAmount').textContent = `RM ${grandTotal.toFixed(2)}`;
+      document.getElementById('totalAmount').textContent = blocked ? "—" : `RM ${grandTotal.toFixed(2)}`;
     }
 
     function updateQty(index, delta) {
-      currentQuoteLines[index].qty = Math.max(1, currentQuoteLines[index].qty + delta);
+      currentQuoteLines[index].qty = Math.max(Math.min(1,currentQuoteLines[index].qty), currentQuoteLines[index].qty + delta);
       recalculate();
     }
 
     function copyWhatsAppSummary() {
-      if (!currentQuoteLines.length) return;
+      if (!currentQuoteLines.length || document.getElementById('confirmBtn').disabled) return showToast(document.getElementById('review').textContent);
       const lines = currentQuoteLines.map(l => {
         const w = l.variableWeight ? (l.qty * l.avgKgPerUnit) : l.qty;
         const unit = l.unitKeys[lang] || l.unitKeys.en;
-        return `• ${l.names[lang] || l.names.en} x ${l.qty} ${unit} = RM ${(w * l.price).toFixed(2)}${l.variableWeight ? ' (' + t('estWeightTag') + ', ' + (lang === 'zh' ? '每公斤 RM ' : 'RM/kg ') + l.price.toFixed(2) + ')' : ''}`;
+        return `• ${l.names[lang] || l.names.en} x ${l.qty} ${unit} = RM ${(Math.round((w * l.price + 1e-9)*100)/100).toFixed(2)}${l.variableWeight ? ' (' + t('estWeightTag') + ', ' + (lang === 'zh' ? '每公斤 RM ' : 'RM/kg ') + l.price.toFixed(2) + ')' : ''}`;
       }).join('\n');
       const total = document.getElementById('totalAmount').textContent;
-      const msg = `*${t('summaryHeader')} (${document.getElementById('quoteId').textContent})*\n${lines}\n*${t('summaryTotal')}: ${total}*\n_${t('summaryNote')}_`;
+      const msg = `*${t('summaryHeader')} (${document.getElementById('quoteId').textContent})*\n${document.getElementById('deliveryNote').textContent}\n${lines}\n*${t('summaryTotal')}: ${total}*\n_${t('summaryNote')}_`;
       navigator.clipboard.writeText(msg);
       showToast(t('toastCopied'));
     }
 
     function confirmCustomerOrder() {
-      if (!currentQuoteLines.length) return;
+      if (!currentQuoteLines.length || document.getElementById('confirmBtn').disabled) return showToast(document.getElementById('review').textContent);
       const badge = document.getElementById('statusBadge');
       badge.className = 'stamp stamp-done';
       badge.textContent = t('confirmedBadge');
@@ -564,3 +600,4 @@
   </script>
 </body>
 </html>
+
