@@ -106,7 +106,7 @@ class FetchAgentSmokeTests(unittest.TestCase):
         # asyncio.run waits for the telemetry executor during shutdown.
         reply = asyncio.run(
             agent.handle_user_query(
-                "Three whole seabass please",
+                "Please quote a trio of whole seabass",
                 sender=sender,
                 sla_seconds=5.0,
             )
@@ -192,7 +192,7 @@ class FetchAgentSmokeTests(unittest.TestCase):
 
         reply = asyncio.run(
             agent.handle_user_query(
-                "Three whole seabass please",
+                "Please quote a trio of whole seabass",
                 sender="agent1qopenaiuser",
                 track_usage=False,
             )
@@ -246,13 +246,37 @@ class FetchAgentSmokeTests(unittest.TestCase):
     def test_local_test_cli_does_not_track(self) -> None:
         output = io.StringIO()
         with (
-            patch("sys.argv", ["agent.py", "--local-test", "Three whole seabass please"]),
+            patch("sys.argv", ["agent.py", "--local-test", "Please quote a trio of whole seabass"]),
             redirect_stdout(output),
         ):
             agent.main()
         self.assertIn("status: completed", output.getvalue())
         self.assertEqual(len(self.mock.llm_calls), 1)
         self.assertEqual(self.mock.ingest_calls, [])
+
+
+class OrderRegression(unittest.TestCase):
+    def test_english_order_without_model(self):
+        text = "Boss, three whole siakap and two trays of eggs, please."
+        rows, pending, _ = agent.inspect_order(text)
+        self.assertFalse(pending)
+        self.assertEqual([(r["id"], r["qty"]) for r in rows], [("siakap", 3), ("telur_a", 2)])
+        self.assertEqual(agent.build_quote(rows)["total"], 73.50)
+
+    def test_model_replay(self):
+        def replay(raw):
+            with patch.object(agent, "resolve_llm_config", return_value=dict(api_key="mock", model_id="mock")), patch.object(
+                agent, "complete_sync", return_value={"text": raw}
+            ):
+                return asyncio.run(agent.parse_order_llm("sample"))
+
+        for bad in ['{"id":"siakap|telur_a","qty":3}', '{"id":"telur_a","qty":2}',
+                    '{"id":"siakap","qty":true}', '{"id":"siakap","qty":1.5}',
+                    '{"id":"siakap","qty":1000001}', '{"id":"siakap","qty":0}']:
+            self.assertEqual(replay('[{"id":"telur_a","qty":2},' + bad + ']'), [])
+        for sku, qty, total in [("siakap", 3, 73.50), ("cili_padi", 5, 100.10)]:
+            rows = replay(json.dumps([dict(id=sku, qty=qty), dict(id="telur_a", qty=2)]))
+            self.assertEqual(agent.build_quote(rows)["total"], total)
 
 
 if __name__ == "__main__":
