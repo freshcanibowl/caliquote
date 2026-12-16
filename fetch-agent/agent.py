@@ -130,10 +130,24 @@ _TIME = re.compile(r"(?:before\s+|sebelum\s+)?\b(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\
 _LINE = re.compile(rf"(-?\d+(?:\.\d+)?)\s*({_UNIT_ALIASES})?\s*([^\d,+;，。\n]+)", re.I)
 
 
+_COUNTS = {word: str(n) for n, word in enumerate(
+    "zero one two three four five six seven eight nine ten".split())}
+_COUNT_UNIT = re.compile(
+    r"\b(" + "|".join(_COUNTS) + r"|\d+)\s+(whole|trays?(?: of)?|kilograms?|kg)\b"
+)
+
+
+def _normalize_count(match):
+    count, unit = match.groups()
+    normalized = "ekor" if unit == "whole" else "tray" if unit.startswith("tray") else "kg"
+    return f"{_COUNTS.get(count, count)} {normalized}"
+
+
 def inspect_order(text):
     times = _TIME.findall(text)
     items, pending = {}, []
-    for match in _LINE.finditer(_TIME.sub(" ", text.lower())):
+    normalized = _COUNT_UNIT.sub(_normalize_count, _TIME.sub(" ", text.lower()))
+    for match in _LINE.finditer(normalized):
         qty, unit, name = match.groups()
         qty = float(qty)
         sku = next((key for key, meta in CATALOG.items()
@@ -171,12 +185,15 @@ async def parse_order_llm(text: str) -> list[dict]:
     cfg = resolve_llm_config()
     if not cfg["api_key"] or not cfg["model_id"]:
         return []
-    sku_list = "|".join(CATALOG.keys())
     system_prompt = (
-        "Extract fresh produce order items from Malaysian Rojak WhatsApp text "
-        f"(English/Malay/Chinese mix) into a strict JSON array ONLY: "
-        f'[{{"id": "{sku_list}", "qty": number}}]. '
-        "Do NOT compute prices. Output JSON only, no prose."
+        "Extract Malaysian produce order lines. Return ONLY a JSON array. "
+        "Use one object per item, each with id and numeric qty. Never combine IDs. "
+        "Convert number words to digits. Allowed IDs: siakap (seabass, whole fish), "
+        "telur_a (trays of eggs), cili_padi (bird’s eye chilli in kg), "
+        "bawang_besar (onions in kg), ayam_bulat (whole chicken). "
+        'Example: one chicken and four kg onions -> [{"id":"ayam_bulat","qty":1},'
+        '{"id":"bawang_besar","qty":4}]. No prices or prose. '
+        "Return [] for unsupported units, unknown items or unclear quantities."
     )
     loop = asyncio.get_running_loop()
     try:
@@ -193,17 +210,23 @@ async def parse_order_llm(text: str) -> list[dict]:
         )
         raw = (result.get("text") or "").strip()
         raw = re.sub(r"```json|```", "", raw).strip()
-        start, end = raw.find("["), raw.rfind("]")
-        if start == -1 or end == -1:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list):
             return []
-        parsed = json.loads(raw[start : end + 1])
-        if isinstance(parsed, list):
-            valid = [
-                {"id": str(p.get("id")), "qty": float(p.get("qty", 0))}
-                for p in parsed
-                if isinstance(p, dict) and p.get("id") in CATALOG and float(p.get("qty", 0) or 0) > 0
-            ]
-            return valid
+        valid, seen = [], set()
+        for row in parsed:
+            if not isinstance(row, dict) or set(row) != {"id", "qty"}:
+                return []
+            sku, qty = row["id"], row["qty"]
+            if not isinstance(sku, str) or sku not in CATALOG or sku in seen:
+                return []
+            if type(qty) not in (int, float) or not 0 < qty <= 1_000_000:
+                return []
+            if CATALOG[sku]["unit"] != "kg" and not float(qty).is_integer():
+                return []
+            seen.add(sku)
+            valid.append({"id": sku, "qty": float(qty)})
+        return valid
     except Exception as exc:
         LOGGER.warning("LLM extraction unavailable, using deterministic parser: %s", exc)
     return []
