@@ -180,7 +180,7 @@ def active_bill(entry):
     return quote
 
 
-async def parse_order_llm(text: str) -> list[dict]:
+async def parse_order_llm(text: str, *, trace: dict | None = None) -> list[dict]:
     """Optional open-model extraction via Nebius Token Factory. Returns [] on any failure."""
     cfg = resolve_llm_config()
     if not cfg["api_key"] or not cfg["model_id"]:
@@ -226,9 +226,12 @@ async def parse_order_llm(text: str) -> list[dict]:
                 return []
             seen.add(sku)
             valid.append({"id": sku, "qty": float(qty)})
+        if valid and trace is not None:
+            trace.update(provider=result["provider"], model=result["model"],
+                         latency_ms=result["latency_ms"])
         return valid
     except Exception as exc:
-        LOGGER.warning("LLM extraction unavailable, using deterministic parser: %s", exc)
+        LOGGER.warning("LLM extraction unavailable: %s", type(exc).__name__)
     return []
 
 
@@ -296,8 +299,7 @@ def render_quote_markdown(quote: dict, quote_ref: str, latency_ms: int, engine: 
     lines_out.append("")
     lines_out.append("Full interactive quote card: " + QUOTE_WEB_BASE)
     lines_out.append("")
-    nebius_note = "nebius: on" if resolve_llm_config()["api_key"] else "nebius: standby (set key for open-model parsing)"
-    lines_out.append(f"`status: completed | engine: {engine} | {nebius_note} | latency: {latency_ms} ms`")
+    lines_out.append(f"`status: completed | engine: {engine} | latency: {latency_ms} ms`")
     return "\n".join(lines_out)
 
 
@@ -446,9 +448,12 @@ async def run_specialist_task(
         return {"text": render_quote_markdown(active_bill(entry), entry["ref"], 1, engine),
                 "model": engine, "latency_ms": 1}
     if not parsed:
-        parsed = await parse_order_llm(text)
+        trace = {}
+        parsed = await parse_order_llm(text, trace=trace)
         if parsed:
-            engine = "nebius-open-model"
+            model = re.sub(r"[^a-zA-Z0-9_./:+-]", "_", str(trace["model"]))[:120]
+            engine = (f"{trace['provider']} | model: {model} | "
+                      f"inference: {trace['latency_ms']} ms")
 
     quote_ref = f"CQ-{datetime.now().strftime('%Y%m%d')}-{uuid4().hex[:4].upper()}"
     quote = build_quote(parsed)
