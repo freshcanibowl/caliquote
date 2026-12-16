@@ -113,7 +113,9 @@ class FetchAgentSmokeTests(unittest.TestCase):
         )
         self.assertIn("### CaliQuote Digital Quote", reply)
         self.assertIn("RM 45.90", reply)
-        self.assertIn("nebius-open-model", reply)
+        self.assertIn("engine: nebius-token-factory", reply)
+        self.assertIn("model: meta-llama/Meta-Llama-3.1-8B-Instruct", reply)
+        self.assertIn("inference:", reply)
         self.assertIn("status: completed", reply)
 
         self.assertEqual(len(self.mock.ingest_calls), 1)
@@ -136,6 +138,7 @@ class FetchAgentSmokeTests(unittest.TestCase):
 
         # Follow-up uses deterministic state without a second model call.
         again = asyncio.run(agent.handle_user_query("add 2kg bawang", sender=sender, track_usage=False))
+        self.assertNotIn("inference:", again)
         self.assertIn("RM 54.30", again)
         self.assertEqual(len(self.mock.llm_calls), 1)
         self.assertEqual(len(self.mock.ingest_calls), 1)
@@ -199,6 +202,8 @@ class FetchAgentSmokeTests(unittest.TestCase):
         )
         self.assertIn("status: completed", reply)
         self.assertIn("RM 45.90", reply)
+        self.assertIn("engine: openai | model: gpt-4o-mini", reply)
+        self.assertNotIn("nebius", reply.lower())
         self.assertEqual(self.mock.llm_calls[0]["auth"], "Bearer test-openai-key")
         self.assertEqual(self.mock.llm_calls[0]["body"]["model"], "gpt-4o-mini")
 
